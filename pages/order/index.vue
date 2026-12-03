@@ -716,8 +716,8 @@ export default {
 }
 
 .product-status.processing {
-	color: #e97a26;
-	background: #fff3eb;
+	color: #b71c1c;
+	background: #fdecec;
 }
 
 .product-status.refunded {

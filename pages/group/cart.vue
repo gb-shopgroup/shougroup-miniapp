@@ -62,7 +62,7 @@
 <script>
 import point from "./point.vue"
 import { savePayCache } from "@/utils/payCache.js"
-import { requireMemberLogin } from "@/utils/auth.js"
+import { requireMemberUserInfo } from "@/utils/auth.js"
 import { getGroupShop, getGroupPoint, addOrder, payOrder, getOpenId } from "@/api/group.js"
 import { 
 	buildOrderPayload, 
@@ -230,8 +230,11 @@ export default {
 		},		
 		// 下单事件
 		async submitOrder() {
-			// 未注册/未登录先引导登录，登录后回到本页继续下单
-			if(!requireMemberLogin({ tip: '请先登录后再下单' })) return
+			// 未注册/未登录，或本地获取不到姓名/手机号时，跳转注册登录页补全资料，登录后回到本页继续下单
+			if(!requireMemberUserInfo({
+				tip: '请先登录并完善用户信息后下单',
+				query: { id: this.groupId, lid: this.leaderId }
+			})) return
 			if(this.createdOrderNo){
 				this.gotoOrderDetail(this.createdOrderNo)
 				return

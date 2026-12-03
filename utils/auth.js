@@ -108,6 +108,27 @@ export function requireMemberLogin(options = {}) {
 	return false
 }
 
+// 是否拿到了下单所需的用户资料（姓名 + 手机号），token 只是登录态，不代表资料完整。
+export function hasMemberUserInfo() {
+	const name = String(uni.getStorageSync('name') || '').trim()
+	const mobile = String(uni.getStorageSync('mobile') || '').trim()
+	return isMemberLoggedIn() && !!name && !!mobile
+}
+
+// 结算守卫：未登录，或已登录但获取不到姓名/手机号，都引导到注册登录页补全资料。
+export function requireMemberUserInfo(options = {}) {
+	if (hasMemberUserInfo()) return true
+	if (!isMemberLoggedIn()) return requireMemberLogin(options)
+	if (options.tip !== false && options.tip !== '') {
+		uni.showToast({ title: options.tip || '请先完善用户信息', icon: 'none' })
+	}
+	goLoginPage({
+		redirect: options.redirect || currentPagePath(),
+		query: options.query || {}
+	})
+	return false
+}
+
 // 登录完成后的回跳：tabBar 页走 switchTab，普通页走 redirectTo，均无则回首页
 export function backAfterLogin(redirect = '') {
 	const path = String(redirect || '').trim()

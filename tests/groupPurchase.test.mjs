@@ -454,6 +454,9 @@ assert.equal(checkoutSource.includes('this.$refs.pointRef.show(this.selectedPoin
 assert.equal(checkoutSource.includes('selectedPointIndex'), false)
 assert.equal(checkoutSource.includes("uni.getStorageSync('pointId')"), false)
 assert.equal(checkoutSource.includes("uni.showToast({ title: '请选择提货点'"), true)
+// 获取不到用户资料时，点击「跟团购买」跳注册登录页，登录后回本页继续下单
+assert.equal(checkoutSource.includes('requireMemberUserInfo'), true)
+assert.equal(checkoutSource.includes("tip: '请先登录并完善用户信息后下单'"), true)
 // ===== 端到端：规格弹层 → 购物车 → 结算快照 → 下单体，skuId 必须一路保留 =====
 const skuGoods = { id: 80, name: '望京外来品种黑玉米', price: 0.4, specs: [{ specId: 1 }] }
 // ① 规格弹层选中规格后加购
@@ -516,6 +519,7 @@ assert.equal(checkoutSource.includes("title: '支付未完成'"), true)
 assert.equal(checkoutSource.includes("confirmText: '查看订单'"), true)
 
 const groupDetailSource = fs.readFileSync(new URL('../pages/group/index.vue', import.meta.url), 'utf8')
+assert.equal(groupDetailSource.includes('requireMemberUserInfo'), true)
 assert.equal(groupDetailSource.includes('const checkoutContext = this.getCurrentCartContext()'), true)
 assert.equal(groupDetailSource.includes('const checkoutGoodsList = this.cartGoodsList'), true)
 assert.equal(groupDetailSource.includes('.map(item => Object.assign({}, item))'), true)

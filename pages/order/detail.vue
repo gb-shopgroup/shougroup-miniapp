@@ -167,7 +167,7 @@
 <script>
 import { getPayCache, removePayCache, savePayCache } from "@/utils/payCache.js"
 import { getErcodeInfo, getGroupPoint, getOpenId, getOrderInfo, getRefundRecords, payOrder as requestPayOrder } from "@/api/group.js"
-import { buildMemberErcodeParams, canMemberOrderApplyRefund, canMemberOrderMakeQr, mergeMemberOrderRefundRecords, normalizeMemberOrder } from "@/utils/memberOrder.js"
+import { buildMemberErcodeParams, canMemberOrderApplyRefund, canMemberOrderMakeQr, getMemberRefundProcessingText, mergeMemberOrderRefundRecords, normalizeMemberOrder } from "@/utils/memberOrder.js"
 import { clearPaidCheckoutSessionState, normalizeGroupPickupPoint } from "@/utils/groupPurchase.js"
 import { requireMemberLogin } from "@/utils/auth.js"
 
@@ -250,7 +250,7 @@ export default {
 			if ([1, 2].includes(status)) return '请按约定时间到服务驿站自提'
 			if (status === 3) return this.displayOrder.receiptTime ? `提货时间 ${this.formatTime(this.displayOrder.receiptTime)}` : '订单已完成提货'
 			if (status === 4) return '订单已退款'
-			if (status === 5) return '退款申请处理中'
+			if (status === 5) return getMemberRefundProcessingText(this.displayOrder.refundFlag)
 			if (status === 6) return '订单已取消'
 			return this.displayOrder.orderTime || ''
 		},
@@ -882,8 +882,8 @@ export default {
 }
 
 .goods-status.processing {
-	color: #e97a26;
-	background: #fff3eb;
+	color: #b71c1c;
+	background: #fdecec;
 }
 
 .goods-status.refunded {

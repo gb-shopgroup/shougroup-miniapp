@@ -152,7 +152,7 @@ export default {
 			return Number(this.orderInfo.refundFlag || this.requestedRefundFlag || 0)
 		},
 		refundTypeText() {
-			return this.refundFlag === 1 ? '仅退款' : (this.refundFlag === 2 ? '退款退货' : '退款')
+			return this.refundFlag === 1 ? '仅退款' : (this.refundFlag === 2 ? '退货退款' : '退款')
 		},
 		refundStatusText() {
 			if (this.refundStatusKey === 'pending') return '待处理'
@@ -311,7 +311,8 @@ export default {
 .goods-spec { margin-top: 6rpx; color: #999; font-size: 22rpx; line-height: 31rpx; }
 .goods-status-list { display: flex; flex-wrap: wrap; gap: 8rpx; margin-top: 9rpx; }
 .goods-meta, .goods-status { color: #888; font-size: 22rpx; line-height: 31rpx; }
-.goods-status.pending, .goods-status.processing { color: #b26a00; }
+.goods-status.pending { color: #b26a00; }
+.goods-status.processing { color: #b71c1c; }
 .goods-status.verified { color: #16803b; }
 .goods-status.refunded { color: #8a5e9a; }
 .goods-side { width: 132rpx; margin-left: 12rpx; text-align: right; }

@@ -17,6 +17,13 @@ import {
 	canLeaderOrderShowVerifyRecords,
 	canLeaderOrderVerify,
 	canLeaderWriteOffGoods,
+	getLeaderRefundTypeSummary,
+	getLeaderRefundTypeSummaryFromRecords,
+	getLeaderRefundApplySummary,
+	getLeaderGoodsApplyMap,
+	getLeaderGoodsUnit,
+	getLeaderRefundProcessedSummary,
+	getLeaderRefundProcessedByGoods,
 	getOrderStatusMeta,
 	getRefundStatusMeta,
 	normalizeLeaderDashboardSummary,
@@ -283,6 +290,196 @@ assert.equal(normalizeLeaderOrder({ goods: [{ id: 103, goodsPrice: 100, goodsNum
 assert.equal(normalizeLeaderOrder({ goods: [{ id: 104, goodsPrice: 0, price: 150, goodsNum: 2, applyRefund: 1 }] }).goods[0].refundAmount, 300)
 assert.equal(normalizeLeaderOrder({ goods: [{ id: 105, goodsPrice: 100, goodsNum: 2, refundAmount: 0, applyRefund: 3 }] }).goods[0].refundAmount, 0)
 // 整数金额是「整元」，绝不能被当成「分」再除以 100（¥3 不能显示成 ¥0.03）。
+// 文档 2026-11-23：售后列表/详情退款类型与数量统计
+assert.equal(getLeaderGoodsUnit({ unit: '个' }), '个')
+assert.equal(getLeaderGoodsUnit({ unit: '  ' }), '件')
+assert.equal(getLeaderGoodsUnit({}), '件')
+const typedRefundOrder = normalizeLeaderOrder({ refundFlagDesc: '仅退款', refundOnlyNum: 2, refundReturnNum: 1 })
+assert.equal(typedRefundOrder.refundFlagDesc, '仅退款')
+assert.equal(typedRefundOrder.refundOnlyNum, 2)
+assert.equal(typedRefundOrder.refundReturnNum, 1)
+assert.deepEqual(getLeaderRefundTypeSummary(typedRefundOrder), [
+	{ text: '仅退款', num: 2 },
+	{ text: '退货退款', num: 1 }
+])
+assert.deepEqual(getLeaderRefundTypeSummary(typedRefundOrder, { labelMode: 'status', pending: true }), [
+	{ text: '申请仅退款', num: 2 },
+	{ text: '申请退货退款', num: 1 }
+])
+assert.deepEqual(getLeaderRefundTypeSummary(typedRefundOrder, { labelMode: 'status', pending: false }), [
+	{ text: '已退款', num: 2 },
+	{ text: '已退货退款', num: 1 }
+])
+assert.deepEqual(getLeaderRefundTypeSummary({ refundOnlyNum: 2, refundStatusText: '已退货' }, { labelMode: 'status' }), [
+	{ text: '已退款', num: 2 },
+	{ text: '已退货退款', num: 0 }
+])
+// 真实申请：数量来自 refundGoodsMsg 原文，类型来自申请记录的 refundFlag
+assert.deepEqual(getLeaderRefundTypeSummaryFromRecords([
+	{ statusKey: 'pending', refundFlag: 2, refundGoodsMsg: '花生8885,申请退数量:1,退款金额:1.0;花生8885,申请退数量:2,退款金额:2.0;' }
+]), [{ text: '申请退货退款', num: 3 }])
+assert.deepEqual(getLeaderRefundTypeSummaryFromRecords([
+	{ statusKey: 'pending', refundFlag: 1, refundGoodsMsg: '土豆,申请退数量:2,退款金额:1.0;' }
+]), [{ text: '申请仅退款', num: 2 }])
+// 待审核申请只算那一条记录（不把已同意的历史数量累加进来）
+const refundRecords = [
+	{ statusKey: 'pending', refundFlag: 2, refundGoodsMsg: '花生8885,申请退数量:1,退款金额:1.0;' },
+	{ statusKey: 'approved', refundFlag: 2, refundGoodsMsg: '花生8885,申请退数量:1,退款金额:1.0;' }
+]
+assert.deepEqual(getLeaderRefundApplySummary({ refundFlag: 2 }, refundRecords), [{ text: '申请退货退款', num: 1 }])
+// 商品行标签：每行只显示该商品自己的申请数量（整单 2 件，每行各 1 件）
+const twoGoodsRecords = [
+	{ statusKey: 'pending', refundFlag: 1, refundGoodsMsg: '红薯新品,申请退数量:1,退款金额:0.3;花生8885,申请退数量:1,退款金额:0.01;' }
+]
+const twoGoodsOrder = { goods: [
+	{ id: 1, name: '红薯新品', specText: '500g', applyRefund: 1 },
+	{ id: 2, name: '花生8885', specText: '500g', applyRefund: 1 }
+] }
+const twoGoodsMap = getLeaderGoodsApplyMap(twoGoodsOrder, [{ statusKey: 'pending', refundFlag: 1, refundGoodsMsg: '红薯新品-500g,申请退数量:1,退款金额:0.3;花生8885-500g,申请退数量:1,退款金额:0.01;' }])
+assert.deepEqual(twoGoodsMap[1], [{ text: '红薯新品 500g 申请仅退款', num: 1, isReturn: false }])
+assert.deepEqual(twoGoodsMap[2], [{ text: '花生8885 500g 申请仅退款', num: 1, isReturn: false }])
+assert.deepEqual(getLeaderGoodsApplyMap({ goods: [{ id: 3, name: '未申请商品', applyRefund: 0 }] }, twoGoodsRecords)[3], undefined)
+// 整单映射：同名多规格各行只拿自己的那段申请，未申请的行不显示
+const sameNameOrder = { goods: [
+	{ id: 1, name: '花生8885', specText: '500g', applyRefund: 1 },
+	{ id: 2, name: '花生8885', specText: '1kg', applyRefund: 0 }
+] }
+const sameNameRecords = [{ statusKey: 'pending', refundFlag: 2, refundGoodsMsg: '花生8885-500g,申请退数量:1,退款金额:0.02;' }]
+const applyMap = getLeaderGoodsApplyMap(sameNameOrder, sameNameRecords)
+assert.deepEqual(applyMap[1], [{ text: '花生8885 500g 申请退货退款', num: 1, isReturn: true }])
+assert.equal(applyMap[2], undefined)
+// 申请原文即使带了其他商品，也只给本次待审核行（applyRefund=1）展示申请标签
+const mixedApplyOrder = { goods: [
+	{ id: 11, name: '红薯新品', specText: '500g', applyRefund: 1, refundNum: 1, refundGoodsNum: 2 },
+	{ id: 12, name: '花生8885', specText: '500g', applyRefund: 2, refundNum: 1, refundGoodsNum: 2 }
+] }
+const mixedApplyRecords = [{ statusKey: 'pending', refundFlag: 2, refundGoodsMsg: '红薯新品-500g,申请退数量:1,退款金额:0.6;花生8885-500g,申请退数量:1,退款金额:0.02;' }]
+const mixedApplyMap = getLeaderGoodsApplyMap(mixedApplyOrder, mixedApplyRecords)
+assert.deepEqual(mixedApplyMap[11], [{ text: '红薯新品 500g 申请退货退款', num: 1, isReturn: true }])
+assert.equal(mixedApplyMap[12], undefined)
+// 申请原文可能带历史累计数量，实际申请数量以商品行 pendingRefundNum 为准，列表/详情同源
+const pendingNumOrder = { goods: [
+	{ id: 21, name: '冬季杨桃09', specText: '500g', applyRefund: 1, pendingRefundNum: 1, refundNum: 2 }
+] }
+const pendingNumRecords = [{ statusKey: 'pending', refundFlag: 2, refundGoodsMsg: '冬季杨桃09-500g,申请退数量:2,退款金额:1.0;' }]
+assert.deepEqual(getLeaderGoodsApplyMap(pendingNumOrder, pendingNumRecords)[21], [
+	{ text: '冬季杨桃09 500g 申请退货退款', num: 1, isReturn: true }
+])
+// 同一订单多条待审核记录时，只取最新一条的申请数量，旧记录的累计数量不能覆盖
+const doublePendingRecords = [
+	{ statusKey: 'pending', refundFlag: 2, addTime: 1, refundGoodsMsg: '冬季杨桃09-500g,申请退数量:2,退款金额:1.0;' },
+	{ statusKey: 'pending', refundFlag: 2, addTime: 2, refundGoodsMsg: '冬季杨桃09-500g,申请退数量:1,退款金额:0.5;' }
+]
+assert.deepEqual(getLeaderGoodsApplyMap({ goods: [
+	{ id: 22, name: '冬季杨桃09', specText: '500g', applyRefund: 1 }
+] }, doublePendingRecords)[22], [
+	{ text: '冬季杨桃09 500g 申请退货退款', num: 1, isReturn: true }
+])
+// 申请类型只取申请记录自身字段，订单级 refundFlag 不同也不能让列表/详情文案不一致
+assert.deepEqual(getLeaderGoodsApplyMap({
+	refundFlag: 2,
+	goods: [{ id: 23, name: '望京大玉米', specText: '个', applyRefund: 1 }]
+}, [{ statusKey: 'pending', refundFlag: 0, refundGoodsMsg: '望京大玉米-个,申请退数量:1,退款金额:0.5;' }])[23], [
+	{ text: '望京大玉米 个 申请仅退款', num: 1, isReturn: false }
+])
+// 仅退款申请包含已核销商品时，仍以记录里的退款类型为准
+assert.deepEqual(getLeaderGoodsApplyMap({ goods: [
+	{ id: 24, name: '红薯新品', specText: '500g', applyRefund: 1, receiptNum: 1, pendingRefundNum: 1 }
+] }, [{ statusKey: 'pending', refundFlag: 1, refundGoodsMsg: '红薯新品-500g,申请退数量:1,退款金额:0.6;' }])[24], [
+	{ text: '红薯新品 500g 申请仅退款', num: 1, isReturn: false }
+])
+// 接口没带退款类型时，退已收货数量才是退货退款的依据
+assert.deepEqual(getLeaderGoodsApplyMap({ goods: [
+	{ id: 25, name: '花生8885', specText: '500g', applyRefund: 1, receiptNum: 1, refundGoodsNum: 1, pendingRefundNum: 1 }
+] }, [{ statusKey: 'pending', refundFlag: 0, refundGoodsMsg: '花生8885-500g,申请退数量:1,退款金额:0.01;' }])[25], [
+	{ text: '花生8885 500g 申请退货退款', num: 1, isReturn: true }
+])
+// 待审核扣减同样只作用于申请行，不能扣掉其他商品已审核的历史数量
+assert.deepEqual(getLeaderRefundProcessedByGoods(mixedApplyOrder, mixedApplyRecords), [
+	{ text: '红薯新品 500g 已退款', num: 1 },
+	{ text: '红薯新品 500g 已退货退款', num: 1 },
+	{ text: '花生8885 500g 已退款', num: 1 },
+	{ text: '花生8885 500g 已退货退款', num: 2 }
+])
+// 底部统计 = 接口累计申请件数（含待审核），待处理订单不扣减
+assert.deepEqual(getLeaderRefundProcessedSummary(refundRecords, { refundReturnNum: 2, refundStatusText: '待处理退货' }), [
+	{ text: '已退款', num: 0 },
+	{ text: '已退货退款', num: 2 }
+])
+assert.deepEqual(getLeaderRefundProcessedSummary([], { refundOnlyNum: 2, refundStatusText: '待处理退货' }), [
+	{ text: '已退款', num: 2 },
+	{ text: '已退货退款', num: 0 }
+])
+assert.deepEqual(getLeaderRefundProcessedSummary(refundRecords, { refundReturnNum: 2, refundStatusText: '已退款' }), [
+	{ text: '已退款', num: 0 },
+	{ text: '已退货退款', num: 2 }
+])
+// 按商品行的统计：直接取接口商品行累计退款数量，带商品名+规格，各 tab/详情一致
+assert.deepEqual(getLeaderRefundProcessedByGoods({
+	goods: [
+		{ name: '红薯新品', specText: '500g', refundNum: 0, refundGoodsNum: 1 },
+		{ name: '花生8885', specText: '500g', refundNum: 1, refundGoodsNum: 0 }
+	]
+}, []), [
+	{ text: '红薯新品 500g 已退货退款', num: 1 },
+	{ text: '花生8885 500g 已退款', num: 1 }
+])
+// 已退货 tab 少返回商品行时，从已同意申请记录补齐已退成功的其他商品
+assert.deepEqual(getLeaderRefundProcessedByGoods({ goods: [
+	{ name: '花生8885', specText: '500g', refundNum: 1, refundGoodsNum: 2 }
+] }, [
+	{ statusKey: 'approved', refundFlag: 2, refundGoodsMsg: '红薯新品-500g,申请退数量:1,退款金额:0.6;' }
+]), [
+	{ text: '花生8885 500g 已退款', num: 1 },
+	{ text: '花生8885 500g 已退货退款', num: 2 },
+	{ text: '红薯新品 500g 已退货退款', num: 1 }
+])
+// 售后记录接口返回完整商品行时，用它补齐当前 tab 未下发、但已审核同意退款的其他商品
+assert.deepEqual(getLeaderRefundProcessedByGoods({ goods: [
+	{ name: '花生8885', specText: '500g', refundNum: 1, refundGoodsNum: 2 }
+] }, [], [
+	{ name: '红薯新品', specText: '500g', refundNum: 0, refundGoodsNum: 1 },
+	{ name: '花生8885', specText: '500g', refundNum: 1, refundGoodsNum: 2 }
+]), [
+	{ text: '红薯新品 500g 已退货退款', num: 1 },
+	{ text: '花生8885 500g 已退款', num: 1 },
+	{ text: '花生8885 500g 已退货退款', num: 2 }
+])
+// 同名商品申请了两个规格：已同意记录必须逐规格展示，不能被商品行的部分累计值覆盖
+assert.deepEqual(getLeaderRefundProcessedByGoods({
+	refundStatusText: '已退款',
+	goods: [
+		{ name: '甜又脆蜜桃', specText: '500g', refundNum: 0, refundGoodsNum: 0 },
+		{ name: '甜又脆蜜桃', specText: '1kg', refundNum: 0, refundGoodsNum: 1 }
+	]
+}, [
+	{ statusKey: 'approved', refundFlag: 2, refundGoodsMsg: '甜又脆蜜桃-1kg,申请退数量:1,退款金额:0.1;甜又脆蜜桃-500g,申请退数量:1,退款金额:0.05;' }
+]), [
+	{ text: '甜又脆蜜桃 1kg 已退货退款', num: 1 },
+	{ text: '甜又脆蜜桃 500g 已退货退款', num: 1 }
+])
+// 待审核申请占坑已计入商品行累计数量，底部必须扣掉，不能展示成已处理
+assert.deepEqual(getLeaderRefundProcessedByGoods({
+	goods: [{ name: '红薯新品', specText: '500g', applyRefund: 1, refundNum: 1, refundGoodsNum: 0 }]
+}, [
+	{ statusKey: 'pending', refundFlag: 1, refundGoodsMsg: '红薯新品-500g,申请退数量:1,退款金额:0.3;' }
+]), [])
+// 待团长处理且没有任何已同意记录时，商品行上的累计字段只是本次申请占坑，已处理统计必须为空
+assert.deepEqual(getLeaderRefundProcessedByGoods({
+	refundStatusText: '待处理退货',
+	goods: [{ name: '望京大玉米', specText: '个', applyRefund: 1, refundNum: 1, refundGoodsNum: 0 }]
+}, [
+	{ statusKey: 'pending', refundFlag: 2, refundGoodsMsg: '望京大玉米-个,申请退数量:1,退款金额:0.5;' }
+]), [])
+assert.deepEqual(getLeaderRefundTypeSummaryFromRecords([]), [])
+assert.deepEqual(getLeaderRefundTypeSummary(normalizeLeaderOrder({})), [])
+// 历史订单没有新字段：从商品行数量兜底
+assert.deepEqual(getLeaderRefundTypeSummary({ goods: [{ refundNum: 2, refundGoodsNum: 0 }] }), [
+	{ text: '仅退款', num: 2 }
+])
+assert.deepEqual(getLeaderRefundTypeSummary({ goods: [{ currentRefundNum: 3 }], refundDesc: '仅退款' }), [
+	{ text: '仅退款', num: 3 }
+])
 assert.equal(normalizeLeaderOrder({ orderPrice: 3 }).orderPrice, 3)
 assert.equal(normalizeLeaderOrder({ goods: [{ goodsPrice: 3 }] }).goods[0].price, 3)
 assert.equal(normalizeLeaderOrder({ goods: [{ goodsPrice: 3, goodsNum: 2, applyRefund: 1 }] }).goods[0].refundAmount, 6)
@@ -612,6 +809,7 @@ if (fs.existsSync(orderIndexUrl)) {
 	assert.equal(orderIndexSource.includes("buildLeaderRefundSelection"), true)
 	assert.equal(orderIndexSource.includes("isLeaderRefundApprovalEmpty(payload)"), true)
 	assert.equal(orderIndexSource.includes("getRefundRecords({ orderNo: key })"), true)
+	assert.equal(orderIndexSource.includes('const detailRecords = this.orderDetailRecordsMap[order.orderNo] || []'), true)
 	assert.equal(orderIndexSource.includes("normalizeMemberRefundRecord"), true)
 	assert.equal(orderIndexSource.includes("'售后记录加载失败，请重试'"), true)
 	// 提示后要立刻跳售后详情：用 modal（可带确认回调），toast 会被跳转打断
@@ -808,10 +1006,33 @@ assert.equal(orderDetailSource.includes('from "@/utils/feedback.js"'), true)
 const orderListActionSource = fs.readFileSync(new URL('../pagesA/order/index.vue', import.meta.url), 'utf8')
 assert.equal(orderListActionSource.includes('approveLeaderRefundOrder(payload, { silentToast: true })'), true)
 assert.equal(orderListActionSource.includes("showActionError(pickActionErrorMessage(err, '处理失败'), { title: '处理失败' })"), true)
+// 售后列表申请标签：退货退款整段深红色，仅退款保留原来的浅色
+assert.equal(orderListActionSource.includes("'is-return': item.isReturn, 'is-only': !item.isReturn"), true)
+assert.equal(orderListActionSource.includes('.goods-refund-type.is-return { color: #ff2d1f; background: #f1f8f2; }'), true)
+assert.equal(orderListActionSource.includes('.order-no text {\n\tcolor: #ff2d1f;'), true)
+assert.equal(orderListActionSource.includes('.goods-refund-type.is-only { color: #ff8a8a; background: #fff9e6; }'), true)
+assert.equal(orderListActionSource.includes('.goods-refund-type { max-width: 100%; padding: 2rpx 10rpx; border-radius: 16rpx; background: #f1f8f2; color: #f05b40; font-size: 19rpx; line-height: 28rpx; word-break: break-all; white-space: normal; }'), true)
+assert.equal(orderListActionSource.includes('.goods-refund-type { max-width: 100%; padding: 2rpx 10rpx; border-radius: 16rpx; background: #f1f8f2; color: #f05b40; font-size: 19rpx; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }'), false)
+assert.equal(orderListActionSource.includes('{{ item.text }} {{ item.num }}{{ goodsUnit(goods) }}'), true)
+assert.equal(orderListActionSource.includes('+{{ goods.num }}{{ goodsUnit(goods) }}'), true)
 assert.equal(orderListActionSource.includes('from "@/utils/feedback.js"'), true)
 assert.equal(orderListActionSource.includes('v-if="activeMainTab !== \'refund\' && (canOpenVerifyDetail(order) || hasAfterSalesDetail(order))" class="refund-actions"'), true)
 assert.equal(orderListActionSource.includes('<view v-if="hasAfterSalesDetail(order)" class="refund-btn primary" @click.stop="goRefundDetail(order)">查看售后</view>'), true)
 assert.equal(orderListActionSource.includes('{{ canOpenVerifyDetail(order) ? \'核销订单\' : \'查看订单\' }}'), true)
+// 售后列表底部统计要用售后记录接口返回的完整商品行，补齐已审核同意退款的其他商品
+assert.equal(orderListActionSource.includes('getLeaderRefundProcessedByGoods(order, records, fullGoods)'), true)
+assert.equal(orderListActionSource.includes('data.goods.map(item => normalizeLeaderOrderGoods(item))'), true)
+assert.equal(orderListActionSource.includes('orderDetailRecordsMap'), true)
+assert.equal(orderListActionSource.includes('const detailRecords = this.orderDetailRecordsMap[order.orderNo] || []'), true)
+// 底部退单统计改为两列表格，标题为「订单商品已退记录；」，行数随数据量变化
+assert.equal(orderListActionSource.includes('订单商品已退记录；'), true)
+assert.equal(orderListActionSource.includes('refundTypeRows(order)'), true)
+assert.equal(orderListActionSource.includes('class="refund-record-table"'), true)
+assert.equal(orderListActionSource.includes('white-space: normal'), true)
+assert.equal(orderListActionSource.includes('word-break: break-all'), true)
+assert.equal(orderListActionSource.includes('{{ item.num }}{{ refundRecordUnit(order, item) }}'), true)
+// 商品行申请标签保持红色，字号缩小 0.5 号
+assert.equal(orderListActionSource.includes('color: #f05b40; font-size: 19rpx'), true)
 
 // 核销列表页：卡片内「核销记录」，展开时才按订单号拉详情（文档：verifyRecords 仅详情接口填充）
 const orderListVerifySource = fs.readFileSync(new URL('../pagesA/order/index.vue', import.meta.url), 'utf8')
@@ -921,15 +1142,43 @@ assert.equal(refundDetailSource.includes("待处理退货"), true)
 assert.equal(refundDetailSource.includes("已退货"), true)
 assert.equal(refundDetailSource.includes("已退货' + this.refundAmount + '元'"), false)
 assert.equal(refundDetailSource.includes("return this.effectiveRefundFlag === 2 ? '已退货退款' : '已退款'"), true)
-assert.equal(refundDetailSource.includes('v-for="goods in refundGoods"'), true)
+assert.equal(refundDetailSource.includes('v-for="goods in displayRefundGoods"'), true)
+assert.equal(refundDetailSource.includes('processedRefundTotals()'), true)
+assert.equal(refundDetailSource.includes('displayRefundGoods()'), true)
 assert.equal(refundDetailSource.includes('isLeaderRefundableGoods'), true)
 assert.equal(refundDetailSource.includes('this.refundGoods.forEach(goods =>'), true)
+// 已处理统计标签放在「退款明细」标题下方，右侧数量统一显示「已退 N份」
+assert.ok(refundDetailSource.indexOf('refundTypeList(false)') > refundDetailSource.indexOf('退款明细'))
+assert.equal(refundDetailSource.includes('{{ refundDetailLabel }}{{ displayRefundNumForGoods(goods) }}{{ goodsUnit(goods) }}'), true)
+assert.equal(refundDetailSource.includes('if (this.isPending && !this.hasApprovedRefundRecord) return 0'), true)
+assert.equal(refundDetailSource.includes("return '已退'"), true)
+// 详情已退记录也改为两列表格，标题与列表一致，文字过长换行
+assert.equal(refundDetailSource.includes('订单商品已退记录；'), true)
+assert.equal(refundDetailSource.includes('refundTypeRows(false)'), true)
+assert.equal(refundDetailSource.includes('class="refund-record-table"'), true)
+assert.equal(refundDetailSource.includes('word-break: break-all'), true)
+assert.equal(refundDetailSource.includes('{{ item.num }}{{ refundRecordUnit(item) }}'), true)
+// 申请中记录放在退款明细下、已退记录表格之前
+assert.equal(refundDetailSource.includes('申请中记录：'), true)
+assert.ok(refundDetailSource.indexOf('申请中记录：') < refundDetailSource.indexOf('订单商品已退记录；'))
+// 申请中记录按商品行展示：商品名 + 规格 + 申请类型 + 数量 + 单位
+assert.equal(refundDetailSource.includes('v-for="item in applyRecordItems"'), true)
+assert.equal(refundDetailSource.includes('{{ item.text }} {{ item.num }}{{ item.unit }}'), true)
+assert.equal(refundDetailSource.includes('applyRecordItems()'), true)
+assert.equal(refundDetailSource.includes('getLeaderGoodsApplyMap(this.order, this.applyRecords)'), true)
+assert.equal(refundDetailSource.includes("'refund-type-item-return': item.isReturn, 'refund-type-item-only': !item.isReturn"), true)
+assert.equal(refundDetailSource.includes('isReturn: Boolean(item.isReturn)'), true)
+assert.equal(refundDetailSource.includes('.refund-type-item-apply.refund-type-item-return { color: #ff2d1f; background: #f1f8f2; }'), true)
+assert.equal(refundDetailSource.includes('.refund-type-item-apply.refund-type-item-only { color: #ff8a8a; background: #fff9e6; }'), true)
+assert.equal(refundDetailSource.includes('refundApplyRecords: []'), true)
+assert.equal(refundDetailSource.includes('this.refundApplyRecords = apiRecords'), true)
 assert.equal(refundDetailSource.includes('currentRefundGoodsMap'), false)
 // 订单商品行必须展示接口返回的 SKU 规格（goodsInfo → specText）。
 assert.equal(refundDetailSource.includes('<text v-if="goods.specText" class="goods-spec">{{ goods.specText }}</text>'), true)
 assert.equal(refundDetailSource.includes('parseRefundGoodsMsg'), false)
 assert.equal(refundDetailSource.includes('currentRefundSegments'), true)
 assert.equal(refundDetailSource.includes('attachLeaderRefundSegments(goodsList, this.currentRefundSegments)'), true)
+assert.equal(refundDetailSource.includes('getLeaderRefundProcessedByGoods(this.order, history, this.refundFullGoods)'), true)
 // 【R4】展示与提交共用同一取数量函数（修复前页面用 refundGoodsNum||num、提交用 refundNum||refundGoodsNum，会显示≠提交）
 assert.equal(refundDetailSource.includes('return resolveLeaderRefundNum(goods, this.effectiveRefundFlag)'), true)
 assert.equal(leaderOrderUtilSource.includes('export function resolveLeaderRefundNum(goods = {}, refundFlag = 0)'), true)
@@ -942,8 +1191,9 @@ assert.equal(refundDetailSource.includes('history.find(item => item.refundGoodsM
 // 退款金额优先用接口的订单退款总额，其次累加记录金额，最后才按商品明细推算
 assert.equal(refundDetailSource.includes('const orderFee = Number(this.order.refundFee || 0)'), true)
 assert.equal(refundDetailSource.includes('const recordFee = (Array.isArray(this.order.history) ? this.order.history : [])'), true)
-// 详情响应自带 refundRecords 时不再多调一次记录接口
+// 详情与售后列表都优先采用订单内嵌 refundRecords 的申请原文；记录接口仅作兜底
 assert.equal(refundDetailSource.includes('const inlineRecords = Array.isArray(this.order.refundRecords)'), true)
+assert.ok(refundDetailSource.indexOf('if (inlineRecords.length)') < refundDetailSource.indexOf('else if (apiRecords.length)'))
 assert.equal(refundDetailSource.includes("buildRefundSelectionForOrder(Object.assign({}, this.order, { goods: this.refundGoods }))"), false)
 assert.equal(refundDetailSource.includes('refundFlag: this.effectiveRefundFlag,'), true)
 assert.equal(refundDetailSource.includes('未匹配到退款商品，请重试'), true)
@@ -1056,6 +1306,7 @@ const refundApplyList = normalizeLeaderRefundApplyList({
 		goods: [{
 			orderGoodsId: 86,
 			goodsId: 48,
+			skuId: 7,
 			goodsName: '西瓜',
 			goodsImg: '/p.png',
 			goodsInfo: '1kg',
@@ -1078,6 +1329,7 @@ assert.equal(refundApplyOrder.nickname, '路文祥')
 assert.equal(refundApplyOrder.mobile, '18513712081')
 assert.equal(refundApplyOrder.refundFlag, 1)
 assert.equal(refundApplyOrder.goods[0].id, 86)
+assert.equal(refundApplyOrder.goods[0].skuId, 7)
 assert.equal(refundApplyOrder.goods[0].specText, '1kg')
 assert.equal(refundApplyOrder.goods[0].applyRefund, 1)
 assert.equal(refundApplyOrder.goods[0].currentRefundAmount, 0.02)
@@ -1242,6 +1494,15 @@ const mixedPayload = buildRefundApprovalPayload({ selection: mixedSelection, sta
 assert.deepEqual(Object.keys(mixedPayload.refundOrderGoodsMap['NO-MIX'].refundGoodsMap), ['94'])
 // 行级过滤也不能被 refundStatus===1 绕过
 assert.equal(Object.keys(buildRefundSelectionForOrder(Object.assign({}, mixedOrder, { refundStatus: 1 }))['NO-MIX'].goodsMap).length, 1)
+// 同名同规格同时存在历史已退行和本次待审核行时，申请原文必须配给待审核行，否则同意退款会因空选择集失败
+const sameSpecOrder = normalizeLeaderOrder({ orderNo: 'NO-SAME', goods: [
+	{ orderGoodsId: 90, goodsName: '冬季杨桃09', goodsInfo: '500g', goodsPrice: 0.5, goodsNum: 3, receiptNum: 1, applyRefund: 2, refundNum: 2, refundGoodsNum: 0 },
+	{ orderGoodsId: 91, goodsName: '冬季杨桃09', goodsInfo: '500g', goodsPrice: 0.5, goodsNum: 3, receiptNum: 1, applyRefund: 1, refundNum: 0, refundGoodsNum: 0 }
+] })
+const sameSpecSelection = buildLeaderRefundSelection(sameSpecOrder, { refundFlag: 2, refundGoodsMsg: '冬季杨桃09-500g,申请退数量:1,退款金额:0.5;' })
+const sameSpecPayload = buildRefundApprovalPayload({ selection: sameSpecSelection, status: 1 })
+assert.deepEqual(Object.keys(sameSpecPayload.refundOrderGoodsMap['NO-SAME'].refundGoodsMap), ['91'])
+assert.equal(isLeaderRefundApprovalEmpty(sameSpecPayload), false)
 
 // R4：显示与提交必须同源
 assert.equal(resolveLeaderRefundNum({ refundNum: 2, refundGoodsNum: 0, num: 5 }, 1), 2)

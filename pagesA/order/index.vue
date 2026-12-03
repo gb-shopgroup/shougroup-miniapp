@@ -108,10 +108,13 @@
 					<text class="buyer-name">{{ order.nickname || order.trueName || '团员' }}</text>
 				</view>
 
-				<view v-for="goods in order.goods" :key="goods.id || goods.goodsId" class="goods-row">
+				<view v-for="goods in order.goods" :key="goods.id || goods.goodsId" class="goods-row" :class="{ 'has-refund-type': activeMainTab === 'refund' && isPendingRefundOrder(order) && refundApplySummary(order, goods).length }">
 					<view class="goods-main">
-						<text class="goods-name">{{ goods.name || '商品名称' }}<text v-if="goods.num"> +{{ goods.num }}件</text></text>
+						<text class="goods-name">{{ goods.name || '商品名称' }}<text v-if="goods.num"> +{{ goods.num }}{{ goodsUnit(goods) }}</text></text>
 						<text v-if="goods.specText" class="goods-spec">{{ goods.specText }}</text>
+					</view>
+					<view v-if="activeMainTab === 'refund' && isPendingRefundOrder(order) && refundApplySummary(order, goods).length" class="goods-refund-types">
+						<text v-for="item in refundApplySummary(order, goods)" :key="item.text" class="goods-refund-type" :class="{ 'is-return': item.isReturn, 'is-only': !item.isReturn }">{{ item.text }} {{ item.num }}{{ goodsUnit(goods) }}</text>
 					</view>
 					<text class="goods-price">¥ {{ formatAmount(goodsDisplayAmount(order, goods)) }}</text>
 				</view>
@@ -120,6 +123,14 @@
 					<text class="order-time">{{ order.orderTime || '--' }}</text>
 					<text>共{{ orderGoodsCount(order) }}件</text>
 					<text>实收￥{{ formatAmount(orderDisplayAmount(order)) }}</text>
+				</view>
+				<view v-if="activeMainTab === 'refund' && refundTypeList(order, false).length" class="refund-record-section">
+					<text class="refund-record-title">订单商品已退记录；</text>
+					<view class="refund-record-table">
+						<view v-for="(row, rowIndex) in refundTypeRows(order)" :key="rowIndex" class="refund-record-row">
+							<text v-for="item in row" :key="item.text" class="refund-record-cell">{{ item.text }} {{ item.num }}{{ refundRecordUnit(order, item) }}</text>
+						</view>
+					</view>
 				</view>
 
 				<view v-if="activeMainTab !== 'refund' || order.refundStatusText !== '未同意'" class="station">
@@ -235,6 +246,11 @@ import {
 	buildRefundSelectionForOrder,
 	buildRefundApprovalPayload,
 	buildLeaderRefundSelection,
+	getLeaderRefundTypeSummary,
+	getLeaderRefundApplySummary,
+	getLeaderGoodsApplyMap,
+	getLeaderGoodsUnit,
+	getLeaderRefundProcessedByGoods,
 	canLeaderOrderShowVerifyRecords,
 	canLeaderOrderVerify,
 	buildLeaderVerifyRecordSegments,
@@ -242,6 +258,7 @@ import {
 	normalizeLeaderDashboardSummary,
 	normalizeLeaderGoodsSummaryItem,
 	normalizeLeaderOrder,
+	normalizeLeaderOrderGoods,
 	parseLeaderOrderScanResult,
 } from "@/utils/leaderOrder.js"
 import { pickActionErrorMessage, showActionError } from "@/utils/feedback.js"
@@ -263,6 +280,11 @@ export default {
 			fromGroupDetail: false,
 			// 售后申请记录：按订单号缓存（内联同意/不同意时需要 refundGoodsMsg 才能构造审核体）
 			refundRecordsMap: {},
+			// 订单详情内嵌的申请记录：与详情页同源，申请数量以这里的最新原文为准
+			orderDetailRecordsMap: {},
+			// 售后记录接口返回的完整商品行（含已退成功的其他商品），按订单号缓存
+			refundGoodsMapInfo: {},
+			refundGoodsLoadedMap: {},
 			// 核销记录：按订单号缓存（展开时才拉详情），以及展开态/加载态
 			verifyRecordsMap: {},
 			verifyRecordsExpandedMap: {},
@@ -581,6 +603,11 @@ export default {
 		async refreshOrders(callback) {
 			this.page = 1
 			this.orderList = []
+			// 每次刷新都重新取申请记录与完整商品行，避免同意退款后仍用旧缓存统计
+			this.refundRecordsMap = {}
+			this.orderDetailRecordsMap = {}
+			this.refundGoodsMapInfo = {}
+			this.refundGoodsLoadedMap = {}
 			// 待处理售后数是团长全局口径，不随订单筛选或当前分页计算。
 			try {
 				await Promise.all([this.loadOrders(), this.loadRefundCount()])
@@ -607,6 +634,15 @@ export default {
 				const list = await this.fetchOrderPage()
 				this.orderList = this.page === 1 ? list : this.orderList.concat(list)
 				this.hasMore = list.length >= this.pageSize
+				// 申请标签和已处理统计都要用申请原文，售后 tab 的所有订单都要取申请记录，
+				// 否则「全部」与「待处理退货」等子 tab 看到的数量会不一致
+				if (this.activeMainTab === 'refund') {
+					list.forEach(order => {
+						if (order && order.orderNo) {
+							this.loadOrderRefundRecords(order.orderNo).catch(() => {})
+						}
+					})
+				}
 			} catch (err) {
 				console.log('加载订单失败：', err)
 				uni.showToast({ title: '加载订单失败', icon: 'none' })
@@ -727,6 +763,53 @@ export default {
 		orderGoodsCount(order) {
 			return (order.goods || []).reduce((sum, item) => sum + Number(item.num || 0), 0)
 		},
+		refundTypeList(order, pending) {
+			if (pending === false) {
+				// 已处理数量按商品行统计：用售后记录接口的完整商品行补齐当前 tab 未返回的已退商品，
+				// 扣掉待审核申请量，带商品名+规格，与申请标签一致
+				const records = this.refundRecordsMap[order.orderNo] || []
+				const fullGoods = this.refundGoodsMapInfo[order.orderNo] || []
+				return getLeaderRefundProcessedByGoods(order, records, fullGoods)
+			}
+			return getLeaderRefundTypeSummary(order, {
+				labelMode: 'status',
+				pending: pending === undefined ? this.isPendingRefundOrder(order) : pending
+			})
+		},
+		// 已处理统计按每行两个数据切分，数据增减时表格行数自动变化
+		refundTypeRows(order) {
+			const list = this.refundTypeList(order, false)
+			const rows = []
+			for (let i = 0; i < list.length; i += 2) rows.push(list.slice(i, i + 2))
+			return rows
+		},
+		// 全页单位统一取商品行 unit，缺失时兜底「件」
+		goodsUnit(row) {
+			return getLeaderGoodsUnit(row)
+		},
+		// 表格数量单位取对应商品行的单位，与商品明细、申请中记录保持一致
+		refundRecordUnit(order, item) {
+			const label = String((item && item.text) || '').replace(/ 已(?:退款|退货退款)$/, '')
+			const goodsList = Array.isArray(order.goods) ? order.goods : []
+			const fullGoods = this.refundGoodsMapInfo[order.orderNo] || []
+			const goods = fullGoods.concat(goodsList).find(row => {
+				const rowLabel = `${String((row && row.name) || '')}${row && row.specText ? ' ' + row.specText : ''}`
+				return rowLabel === label
+			})
+			return getLeaderGoodsUnit(goods)
+		},
+		// 圈中的申请标签：整单一次配对后按商品行取，避免同名多行重复显示同一段申请
+		refundApplyMap(order) {
+			// 申请数量与详情页同源：优先用订单详情内嵌记录，清单接口仅作兜底
+			const detailRecords = this.orderDetailRecordsMap[order.orderNo] || []
+			const records = detailRecords.length ? detailRecords : (this.refundRecordsMap[order.orderNo] || [])
+			return getLeaderGoodsApplyMap(order, records)
+		},
+		refundApplySummary(order, goods) {
+			const map = this.refundApplyMap(order)
+			const key = goods.id || goods.goodsId || goods.name
+			return map[key] || []
+		},
 		orderStatusText(order) {
 			if (this.activeMainTab === 'refund') return this.refundStatusText(order)
 			return order.statusText
@@ -749,14 +832,31 @@ export default {
 		async loadOrderRefundRecords(orderNo) {
 			const key = orderNo || ''
 			if (!key) return { records: [], failed: false }
-			if (this.refundRecordsMap[key]) return { records: this.refundRecordsMap[key], failed: false }
+			// 记录与完整商品行都缓存过才跳过；否则请求一次把底部统计需要的商品补齐
+			if (this.refundRecordsMap[key] && this.refundGoodsLoadedMap[key] && this.orderDetailRecordsMap[key]) {
+				return { records: this.refundRecordsMap[key], failed: false }
+			}
 			try {
-				const res = await getRefundRecords({ orderNo: key })
+				const [recordsResult, detailResult] = await Promise.allSettled([
+					getRefundRecords({ orderNo: key }),
+					getLeaderOrderInfo({ orderNo: key })
+				])
+				const res = recordsResult.status === 'fulfilled' ? recordsResult.value : null
 				const data = res && res.data
 				const rows = ['records', 'refundRecords', 'recodes', 'history', 'logs']
 					.reduce((result, field) => result.length ? result : (Array.isArray(data && data[field]) ? data[field] : []), [])
 				const records = rows.map(item => normalizeMemberRefundRecord(item))
 				this.refundRecordsMap = Object.assign({}, this.refundRecordsMap, { [key]: records })
+				const detailData = detailResult.status === 'fulfilled' ? (detailResult.value && detailResult.value.data) : null
+				const inlineRecords = detailData && Array.isArray(detailData.refundRecords) ? detailData.refundRecords : []
+				this.orderDetailRecordsMap = Object.assign({}, this.orderDetailRecordsMap, {
+					[key]: inlineRecords.map(item => normalizeMemberRefundRecord(item))
+				})
+				// 售后记录接口带完整商品行，用于补齐「已退货」tab 下未返回但已退成功的商品
+				if (Array.isArray(data && data.goods)) {
+					this.refundGoodsMapInfo = Object.assign({}, this.refundGoodsMapInfo, { [key]: data.goods.map(item => normalizeLeaderOrderGoods(item)) })
+					this.refundGoodsLoadedMap = Object.assign({}, this.refundGoodsLoadedMap, { [key]: true })
+				}
 				return { records, failed: false }
 			} catch (err) {
 				console.log('加载售后申请记录失败：', err)
@@ -766,9 +866,13 @@ export default {
 		async buildOrderRefundSelection(order = {}) {
 			const loaded = await this.loadOrderRefundRecords(order.orderNo)
 			if (loaded.failed) return { selection: {}, failed: true }
-			const records = loaded.records
-			const applyRecord = records.find(item => item.statusKey === 'pending' && item.refundGoodsMsg) ||
-				records.find(item => item.statusKey === 'pending') || null
+			// 审核数量必须与页面展示同源：优先订单详情内嵌记录，多条待审核时取最新一条
+			const detailRecords = this.orderDetailRecordsMap[order.orderNo] || []
+			const records = detailRecords.length ? detailRecords : loaded.records
+			const applyRecord = records
+				.filter(item => item && item.statusKey === 'pending' && item.refundGoodsMsg)
+				.sort((a, b) => Number((b && b.addTime) || 0) - Number((a && a.addTime) || 0))[0] ||
+				records.find(item => item && item.statusKey === 'pending') || null
 			const refundFlag = Number(order.refundFlag || (applyRecord && applyRecord.refundFlag) || 0)
 			const selection = buildLeaderRefundSelection(Object.assign({}, order, { refundFlag }), {
 				refundGoodsMsg: (applyRecord && applyRecord.refundGoodsMsg) || ''
@@ -1556,6 +1660,11 @@ export default {
 	flex-direction: column;
 }
 
+/* 有申请标签时让商品名区域收缩，标签在商品名和价格之间居中 */
+.goods-row.has-refund-type .goods-main {
+	flex: 0 1 auto;
+}
+
 .goods-name {
 	min-width: 0;
 	flex: 1;
@@ -1574,6 +1683,30 @@ export default {
 	color: #999;
 	font-size: 23rpx;
 }
+
+.refund-record-section { margin-top: 10rpx; }
+.refund-record-title { display: block; margin-bottom: 8rpx; color: #666; font-size: 23rpx; }
+.refund-record-table { width: 100%; border: 1rpx solid #e5e5e5; border-radius: 8rpx; overflow: hidden; background: #fafafa; }
+.refund-record-row { display: flex; }
+.refund-record-cell {
+	flex: 1;
+	min-width: 0;
+	padding: 10rpx 12rpx;
+	border-right: 1rpx solid #e5e5e5;
+	border-bottom: 1rpx solid #e5e5e5;
+	color: #16a34a;
+	font-size: 22rpx;
+	text-align: center;
+	line-height: 32rpx;
+	white-space: normal;
+	word-break: break-all;
+}
+.refund-record-cell:last-child { border-right: 0; }
+.refund-record-row:last-child .refund-record-cell { border-bottom: 0; }
+.goods-refund-types { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4rpx; margin: 0 8rpx; }
+.goods-refund-type { max-width: 100%; padding: 2rpx 10rpx; border-radius: 16rpx; background: #f1f8f2; color: #f05b40; font-size: 19rpx; line-height: 28rpx; word-break: break-all; white-space: normal; }
+.goods-refund-type.is-return { color: #ff2d1f; background: #f1f8f2; }
+.goods-refund-type.is-only { color: #ff8a8a; background: #fff9e6; }
 
 .summary-row {
 	justify-content: flex-end;

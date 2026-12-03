@@ -134,6 +134,11 @@ export function getMemberRefundFlagMeta(flag) {
 		: { key: 'only', text: '仅退款' }
 }
 
+// 申请中的统一文案：列表、订单详情、售后详情共用同一判断，避免同一订单出现不同叫法。
+export function getMemberRefundProcessingText(flag = 0) {
+	return Number(flag) === MEMBER_REFUND_FLAGS.RETURN_AND_REFUND ? '退货退款处理中' : '仅退款处理中'
+}
+
 export function getMemberOrderStatusMeta(status) {
 	const value = Number(status)
 	const map = {
@@ -306,12 +311,36 @@ export function normalizeMemberOrderGoods(goods = {}) {
 }
 
 export function resolveMemberRefundFlag(row = {}, goods = []) {
+	const applyingGoods = goods.filter(isMemberRefundPending)
+	// 售后记录里的申请类型最权威；仅退款申请可能同时包含已核销商品，不能只看核销数量。
+	const records = Array.isArray(row.refundRecords) ? row.refundRecords : []
+	const pendingRecord = records.find(item => item && (item.statusKey === 'pending' || Number(item.isAgree || 0) === 0)) ||
+		records.find(item => item && Number(item.refundFlag || 0) > 0) || null
+	const recordFlag = Number((pendingRecord && pendingRecord.refundFlag) || 0)
+	if ([MEMBER_REFUND_FLAGS.ONLY_REFUND, MEMBER_REFUND_FLAGS.RETURN_AND_REFUND].includes(recordFlag)) return recordFlag
+
+	// 商品行的退已收货/退待收货数量比订单级 refundFlag 更贴近本次申请行为。
+	if (applyingGoods.length) {
+		const hasReturnNum = applyingGoods.some(item => Number(item.refundGoodsNum || 0) > 0)
+		const hasOnlyNum = applyingGoods.some(item => item.hasRefundNum && Number(item.refundNum || 0) > 0)
+		if (hasReturnNum && !hasOnlyNum) return MEMBER_REFUND_FLAGS.RETURN_AND_REFUND
+		if (hasOnlyNum && !hasReturnNum) return MEMBER_REFUND_FLAGS.ONLY_REFUND
+		if (hasReturnNum && hasOnlyNum) {
+			const flag = Number(row.refundFlag || 0)
+			if ([MEMBER_REFUND_FLAGS.ONLY_REFUND, MEMBER_REFUND_FLAGS.RETURN_AND_REFUND].includes(flag)) return flag
+			return MEMBER_REFUND_FLAGS.RETURN_AND_REFUND
+		}
+	}
+
 	const refundFlag = Number(row.refundFlag || 0)
 	if ([MEMBER_REFUND_FLAGS.ONLY_REFUND, MEMBER_REFUND_FLAGS.RETURN_AND_REFUND].includes(refundFlag)) return refundFlag
-	const applyingGoods = goods.filter(isMemberRefundPending)
-	if (!applyingGoods.length) return 0
-	if (applyingGoods.every(item => Number(item.receiptNum || 0) === 0)) return MEMBER_REFUND_FLAGS.ONLY_REFUND
-	if (applyingGoods.every(item => Number(item.pendingReceiptNum || 0) === 0)) return MEMBER_REFUND_FLAGS.RETURN_AND_REFUND
+
+	// 没有任何类型字段时才按核销情况兜底：只有全部未核销/全部已核销才给整单结论；
+	// 部分核销的申请交给 getMemberGoodsStatusList 按每行可退数量判断，避免把仅退款误标成退货退款。
+	if (applyingGoods.length) {
+		if (applyingGoods.every(item => Number(item.receiptNum || 0) === 0)) return MEMBER_REFUND_FLAGS.ONLY_REFUND
+		if (applyingGoods.every(item => Number(item.pendingReceiptNum || 0) === 0)) return MEMBER_REFUND_FLAGS.RETURN_AND_REFUND
+	}
 	return 0
 }
 
@@ -352,8 +381,7 @@ export function getMemberGoodsStatusList(goods = {}, refundFlag = 0, orderStatus
 	if (onlyRefundNum > 0) statusList.push({ key: 'refunded', text: `已退款 ${onlyRefundNum}${unit}`, tone: 'refunded' })
 	if (returnRefundNum > 0) statusList.push({ key: 'returnRefunded', text: `已退货退款 ${returnRefundNum}${unit}`, tone: 'refunded' })
 	if (pendingNum > 0) {
-		const text = pendingFlag === MEMBER_REFUND_FLAGS.RETURN_AND_REFUND ? '退货退款处理中' : '退款处理中'
-		statusList.push({ key: 'refundPending', text: `${text} ${pendingNum}${unit}`, tone: 'processing' })
+		statusList.push({ key: 'refundPending', text: `${getMemberRefundProcessingText(pendingFlag)} ${pendingNum}${unit}`, tone: 'processing' })
 	}
 	return statusList
 }
@@ -440,11 +468,22 @@ export function mergeMemberOrderRefundRecords(order = {}, records = []) {
 	const latest = history[0]
 	// “补充说明”来自团员申请退款时填写的 extraReason；后续同意/拒绝记录可能携带团长处理说明，不能覆盖申请说明。
 	const applyRecord = history.find(item => item.statusKey === 'pending') || history[history.length - 1]
+	// 售后记录可能纠正订单上的退款类型，合并后要同步重算商品状态，避免详情顶部、标签与售后类型不一致。
+	const resolvedFlag = resolveMemberRefundFlag(
+		Object.assign({}, order, { refundFlag: latest.refundFlag || order.refundFlag, refundRecords: history }),
+		order.goods || []
+	)
+	const goodsWithStatus = Array.isArray(order.goods)
+		? order.goods.map(item => Object.assign({}, item, {
+			statusList: getMemberGoodsStatusList(item, resolvedFlag, order.status)
+		}))
+		: order.goods
 	return Object.assign({}, order, {
 		reason: applyRecord.actionReason || latest.actionReason || order.reason || '',
 		refundDesc: applyRecord.extraReason || order.refundDesc || '',
 		applyTime: applyRecord.time || latest.time || order.applyTime || '',
-		refundFlag: resolveMemberRefundFlag(Object.assign({}, order, { refundFlag: latest.refundFlag || order.refundFlag }), order.goods || []),
+		refundFlag: resolvedFlag,
+		goods: goodsWithStatus,
 		history
 	})
 }

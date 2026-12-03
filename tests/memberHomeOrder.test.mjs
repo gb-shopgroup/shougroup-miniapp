@@ -27,6 +27,7 @@ import {
 	getMemberGoodsStatusList,
 	getMemberRefundDisplayNum,
 	getMemberRefundGoodsKey,
+	getMemberRefundProcessingText,
 	hasMemberOnlyRefundApplied,
 	isMemberOrderCancelled,
 	isMemberRefundPending,
@@ -542,7 +543,38 @@ const pendingOnlyRefundGoods = normalizeMemberOrder({
 }).goods
 assert.equal(resolveMemberRefundFlag({}, pendingOnlyRefundGoods), MEMBER_REFUND_FLAGS.ONLY_REFUND)
 assert.equal(getMemberRefundDisplayNum(pendingOnlyRefundGoods[0], MEMBER_REFUND_FLAGS.ONLY_REFUND), 2)
-assert.deepEqual(getMemberGoodsStatusList(pendingOnlyRefundGoods[0], MEMBER_REFUND_FLAGS.ONLY_REFUND).map(item => item.text), ['退款处理中 2件'])
+assert.deepEqual(getMemberGoodsStatusList(pendingOnlyRefundGoods[0], MEMBER_REFUND_FLAGS.ONLY_REFUND).map(item => item.text), ['仅退款处理中 2件'])
+// 退已收货数量明确存在时，即使接口下发仅退款也要识别为退货退款
+const receivedApplyOrder = normalizeMemberOrder({
+	refundFlag: 1,
+	goods: [{ id: 34, goodsName: '红薯新品', goodsNum: 2, receiptNum: 1, refundGoodsNum: 1, goodsPrice: 0.6, goodsInfo: '500g', applyRefund: 1 }]
+})
+assert.equal(receivedApplyOrder.refundFlag, MEMBER_REFUND_FLAGS.RETURN_AND_REFUND)
+assert.deepEqual(receivedApplyOrder.goods[0].statusList.map(item => item.text), ['待提货 1件', '退货退款处理中 1件'])
+// 仅退款申请即使包含已核销商品，也不能显示成退货退款
+const onlyRefundWithReceivedGoods = normalizeMemberOrder({
+	refundFlag: 1,
+	goods: [{ id: 37, goodsName: '红薯新品', goodsNum: 2, receiptNum: 1, refundNum: 1, goodsPrice: 0.6, goodsInfo: '500g', applyRefund: 1 }]
+})
+assert.equal(onlyRefundWithReceivedGoods.refundFlag, MEMBER_REFUND_FLAGS.ONLY_REFUND)
+assert.deepEqual(onlyRefundWithReceivedGoods.goods[0].statusList.map(item => item.text), ['已核销 1件', '仅退款处理中 1件'])
+// 部分核销且接口没给类型字段时，按每行可退数量兜底为仅退款，不能整单判成退货退款
+const partialReceivedApplyOrder = normalizeMemberOrder({
+	status: 5,
+	goods: [
+		{ id: 38, goodsName: '红薯新品', goodsNum: 2, receiptNum: 1, goodsPrice: 0.6, goodsInfo: '500g', applyRefund: 1 },
+		{ id: 39, goodsName: '朝阳神仙大苹果', goodsNum: 4, receiptNum: 1, goodsPrice: 0.02, goodsInfo: '500g', applyRefund: 1 }
+	]
+})
+assert.equal(partialReceivedApplyOrder.refundFlag, 0)
+assert.equal(partialReceivedApplyOrder.goods.every(item => item.statusList.some(status => status.text.includes('仅退款处理中'))), true)
+assert.equal(partialReceivedApplyOrder.goods.some(item => item.statusList.some(status => status.text.includes('退货退款处理中'))), false)
+// 售后记录里的申请类型最权威，合并后商品状态也要同步重算
+const mergedOnlyRefundOrder = mergeMemberOrderRefundRecords(receivedApplyOrder, [
+	{ id: 9, orderNo: 'NO-ONLY', isAgree: 0, refundFlag: 1, addTime: 1780000200 }
+])
+assert.equal(mergedOnlyRefundOrder.refundFlag, MEMBER_REFUND_FLAGS.ONLY_REFUND)
+assert.deepEqual(mergedOnlyRefundOrder.goods[0].statusList.map(item => item.text), ['已核销 1件', '仅退款处理中 1件'])
 
 const rejectedAndPendingRefundGoods = normalizeMemberOrder({
 	goods: [
@@ -624,6 +656,8 @@ assert.equal(authSource.includes("userInfo.wxAccessToken || userInfo.accessToken
 assert.equal(authSource.includes("WX_ACCESS_TOKEN_STORAGE_KEY = 'wx_access_token'"), true)
 assert.equal(authSource.includes("MEMBER_BOUND_LEADER_STORAGE_KEY = 'member_bound_leader_id'"), true)
 assert.equal(authSource.includes('export function cacheMemberBoundLeaderId'), true)
+assert.equal(authSource.includes('export function hasMemberUserInfo'), true)
+assert.equal(authSource.includes('export function requireMemberUserInfo'), true)
 
 const homeSource = fs.readFileSync(new URL('../pages/index/index.vue', import.meta.url), 'utf8')
 assert.equal(homeSource.includes('getMemberGroupActivityList'), true)
@@ -719,9 +753,11 @@ assert.equal(normalizeMemberOrder({ orderNo: 'NO1' }).remark, '')
 const memberOrderDetailSource = fs.readFileSync(new URL('../pages/order/detail.vue', import.meta.url), 'utf8')
 assert.equal(memberOrderDetailSource.includes('v-if="displayOrder.remark"'), true)
 assert.equal(memberOrderDetailSource.includes('{{ displayOrder.remark }}'), true)
+assert.equal(memberOrderDetailSource.includes('.goods-status.processing {\n\tcolor: #b71c1c;'), true)
 // 其它订单页不渲染备注（按需求只补 C 端详情）
 const memberOrderListSource = fs.readFileSync(new URL('../pages/order/index.vue', import.meta.url), 'utf8')
 assert.equal(memberOrderListSource.includes('order-remark'), false)
+assert.equal(memberOrderListSource.includes('.product-status.processing {\n\tcolor: #b71c1c;'), true)
 
 // ===== C 端团购详情页：同一套标签药丸（接口补 tagId/tagName 后直接渲染）=====
 const memberGroupDetailSource = fs.readFileSync(new URL('../pages/group/index.vue', import.meta.url), 'utf8')
@@ -935,7 +971,11 @@ assert.equal(orderDetailSource.includes("this.goRefundDetail()"), true)
 assert.equal(orderDetailSource.includes('/pages/order/refund?orderNo='), true)
 assert.equal(orderDetailSource.includes('/pages/order/refundDetail?orderNo='), true)
 assert.equal(orderDetailSource.includes("uni.showToast({ title: '支付已超时，请重新下单'"), true)
-assert.equal(orderDetailSource.includes("if (status === 5) return '退款申请处理中'"), true)
+// 详情顶部售后副文案与商品标签、售后详情使用同一套申请中叫法。
+assert.equal(getMemberRefundProcessingText(MEMBER_REFUND_FLAGS.ONLY_REFUND), '仅退款处理中')
+assert.equal(getMemberRefundProcessingText(MEMBER_REFUND_FLAGS.RETURN_AND_REFUND), '退货退款处理中')
+assert.equal(orderDetailSource.includes("if (status === 5) return getMemberRefundProcessingText(this.displayOrder.refundFlag)"), true)
+assert.equal(orderDetailSource.includes('getMemberRefundProcessingText, mergeMemberOrderRefundRecords'), true)
 assert.equal(orderDetailSource.includes('getPayCache(this.orderInfo.orderNo)'), true)
 assert.equal(orderDetailSource.includes("requestPayOrder({ orderNo: this.orderInfo.orderNo, openid })"), true)
 assert.equal(orderDetailSource.includes('receiptOrder'), false)
@@ -1088,6 +1128,7 @@ assert.equal(refundDetailSource.includes("{{ goods.name || '商品名称' }}{{ g
 assert.equal(refundSource.includes("{{ goods.name || '商品名称' }}{{ goods.specText ? '（' + goods.specText + '）' : '' }}"), true)
 assert.equal(refundDetailSource.includes('order-overview'), true)
 assert.equal(refundDetailSource.includes('refund-fee'), true)
+assert.equal(refundDetailSource.includes('.goods-status.processing { color: #b71c1c; }'), true)
 assert.equal(refundDetailSource.includes('mergeMemberOrderRefundRecords(order, records)'), true)
 assert.equal(refundDetailSource.includes('mergeMemberOrderRefundRecords(detail, records)'), true)
 assert.equal(refundDetailSource.includes('reason: detail.reason || order.reason'), false)
@@ -1099,6 +1140,7 @@ assert.equal(refundDetailSource.includes('refundDisplayAmount'), true)
 assert.equal(refundDetailSource.includes("退款 {{ goodsRefundNum(goods) }}{{ goods.unit || '件' }}，￥{{ goodsRefundAmountText(goods) }}"), true)
 assert.equal(refundDetailSource.includes('取消售后接口未配置'), false)
 assert.equal(refundDetailSource.includes('售后类型：'), true)
+assert.equal(refundDetailSource.includes("this.refundFlag === 2 ? '退货退款'"), true)
 
 const orderListSource = fs.readFileSync(new URL('../pages/order/index.vue', import.meta.url), 'utf8')
 // 订单 tab 页已彻底移除门店码落地逻辑（scene/热启动补拿/去重指纹全部删除）

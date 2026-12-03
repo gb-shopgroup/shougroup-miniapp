@@ -170,7 +170,7 @@ import { hasGroupIntroContent, resolveActivityLeaderId } from "@/utils/groupPres
 import { getCartQuantityForGoods, isGoodsSoldOut, normalizeGroupGoodsList, resolveSharedGoodsId, setCartGoodsQuantity, updateCartGoodsQuantity } from "@/utils/groupPurchase.js"
 import { formatGroupDateTime, normalizeRichTextImages } from "@/utils/leaderGroup.js"
 import { getGroupLabelStyle, isMemberGroupOnline, normalizeMemberHomeRecord, resolveMemberHomeLogsData } from "@/utils/memberHome.js"
-import { cacheMemberBoundLeaderId, cacheMemberLoginInfo, pickMemberBoundLeaderId, requireMemberLogin } from "@/utils/auth.js"
+import { cacheMemberBoundLeaderId, cacheMemberLoginInfo, pickMemberBoundLeaderId, requireMemberLogin, requireMemberUserInfo } from "@/utils/auth.js"
 import { 
 	getGroupShop, 
 	getGroupInfo, 
@@ -636,7 +636,12 @@ export default {
 		},
 		// 去结算页面
 		goToCartCheckPage() {
-			
+			// 获取不到用户资料时，点击「跟团购买」先进注册登录页，登录后由 redirect 回到本页继续结算
+			if (!requireMemberUserInfo({
+				tip: '请先登录并完善用户信息后下单',
+				query: { id: this.groupId, lid: this.leaderId }
+			})) return
+
 			// 生成结算快照，不直接改写当前详情页/半弹窗正在渲染的购物车数组。
 			const checkoutGoodsList = this.cartGoodsList
 				.filter(item => Number(item.num || 0) > 0)

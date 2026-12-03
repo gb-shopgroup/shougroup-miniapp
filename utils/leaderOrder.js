@@ -115,6 +115,11 @@ function yuanAmount(value) {
 	return Number(amount.toFixed(2))
 }
 
+// 团长端展示单位统一取商品行 unit，缺失时按团购常用「件」兜底。
+export function getLeaderGoodsUnit(row = {}) {
+	return String((row && row.unit) || '').trim() || '件'
+}
+
 export function normalizeLeaderOrderGoods(row = {}) {
 	const goodsNum = Number(firstValue(row, ['goodsNum', 'num', 'buyNum'], 0) || 0)
 	const receiptNum = Number(firstValue(row, ['receiptNum', 'receivedNum'], 0) || 0)
@@ -181,6 +186,8 @@ export function normalizeLeaderVerifyRecords(list = []) {
 				const specText = row.skuNames || ''
 				return {
 					goodsId: Number(row.goodsId || 0),
+					// 文档 2026-11-23：核销明细每行补齐 skuId（无规格为 0）
+					skuId: Number(row.skuId || 0),
 					name,
 					specText,
 					unit,
@@ -298,6 +305,10 @@ export function normalizeLeaderOrder(row = {}) {
 		refundStatusText: refundMeta.text,
 		refundTone: refundMeta.tone,
 		refundFlag: Number(firstValue(row, ['refundFlag'], 0) || 0),
+		// 文档 2026-11-23：退款类型说明与两种类型的商品数量合计（来自商品维度退款申请表）
+		refundFlagDesc: row.refundFlagDesc || '',
+		refundOnlyNum: Number(firstValue(row, ['refundOnlyNum'], 0) || 0),
+		refundReturnNum: Number(firstValue(row, ['refundReturnNum'], 0) || 0),
 		receiptType: Number(row.receiptType || 1),
 		trueName: row.trueName || row.nickname || '',
 		telephone: row.telephone || row.mobile || '',
@@ -483,6 +494,308 @@ export function buildLeaderGoodsSummary(orders = []) {
 
 // 本次退款数量：申请原文（currentRefundNum）优先，否则按退款类型取对应占坑数量。
 // 页面展示与实际提交必须走同一个函数，否则会出现「页面显示退 5 件、实际提交 2 件」。
+// 售后列表/详情的退款类型统计：仅退款数量 + 退货退款数量。
+// 优先用接口新字段 refundOnlyNum / refundReturnNum；历史订单没下发时，从商品行累计
+// refundNum（退待收货部分=仅退款）与 refundGoodsNum（退已收货部分=退货退款）；
+// 若只有本次申请数量 currentRefundNum，则按退款类型标识归类。
+export function getLeaderRefundTypeSummary(order = {}, options = {}) {
+	let only = Number(firstValue(order, ['refundOnlyNum'], 0) || 0)
+	let returned = Number(firstValue(order, ['refundReturnNum'], 0) || 0)
+	if (!only && !returned) {
+		const goods = Array.isArray(order.goods) ? order.goods : []
+		let currentNum = 0
+		goods.forEach(item => {
+			only += Number(firstValue(item, ['refundNum'], 0) || 0)
+			returned += Number(firstValue(item, ['refundGoodsNum'], 0) || 0)
+			currentNum += Number(firstValue(item, ['currentRefundNum'], 0) || 0)
+		})
+		if (!only && !returned && currentNum > 0) {
+			const flag = Number(firstValue(order, ['refundFlag'], 0) || 0)
+			const desc = String(firstValue(order, ['refundFlagDesc', 'refundDesc'], '') || '')
+			if (flag === 1 || (!flag && desc.includes('仅退款'))) only = currentNum
+			else if (flag === 2 || (!flag && desc.includes('退货退款'))) returned = currentNum
+		}
+	}
+	// 申请中加「申请」；已处理加「已退款 / 已退货退款」，和列表状态口径一致
+	const labelMode = options.labelMode || ''
+	const pending = options.pending !== undefined
+		? Boolean(options.pending)
+		: String(firstValue(order, ['refundStatusText'], '') || '') === '待处理退货'
+	const formatLabel = base => {
+		if (labelMode !== 'status') return base
+		if (pending) return `申请${base}`
+		return base === '仅退款' ? '已退款' : `已${base}`
+	}
+	const summary = []
+	if (labelMode === 'status' && !pending && (only > 0 || returned > 0)) {
+		// 已处理的售后：两项都展示，数量为 0 的也要看到口径
+		summary.push({ text: '已退款', num: only })
+		summary.push({ text: '已退货退款', num: returned })
+	} else {
+		if (only > 0) summary.push({ text: formatLabel('仅退款'), num: only })
+		if (returned > 0) summary.push({ text: formatLabel('退货退款'), num: returned })
+	}
+	return summary
+}
+
+// 按真实售后申请记录统计：数量取申请原文 refundGoodsMsg 的「申请退数量」之和，
+// 类型取记录的 refundFlag（1=仅退款，2=退货退款）。「申请...」口径的标签统一用它。
+export function getLeaderRefundTypeSummaryFromRecords(records = [], options = {}) {
+	const list = Array.isArray(records) ? records : []
+	const isPending = item => item && (item.statusKey === 'pending' || Number(item.isAgree || 0) === 0)
+	const apply = list.find(item => isPending(item) && item.refundGoodsMsg) ||
+		list.find(item => item && item.refundGoodsMsg) ||
+		list[0]
+	if (!apply) return []
+	const segments = parseLeaderRefundGoodsSegments(apply.refundGoodsMsg)
+	let num = 0
+	Object.keys(segments).forEach(name => {
+		;(segments[name] || []).forEach(segment => {
+			num += Number(segment.num || 0)
+		})
+	})
+	if (!(num > 0)) return []
+	const flag = Number(apply.refundFlag || 0) || Number(options.refundFlag || 0)
+	const desc = String(apply.refundFlagDesc || options.refundFlagDesc || '')
+	let text = ''
+	if (flag === 1 || (!flag && desc.includes('仅退款'))) text = '申请仅退款'
+	else if (flag === 2 || (!flag && desc.includes('退货退款'))) text = '申请退货退款'
+	return text ? [{ text, num }] : []
+}
+
+// 申请原文里的数量合计（只算指定记录，不跨记录累加）
+function sumRefundRecordSegments(record = {}) {
+	const segments = parseLeaderRefundGoodsSegments(record.refundGoodsMsg || '')
+	let num = 0
+	Object.keys(segments).forEach(name => {
+		;(segments[name] || []).forEach(segment => {
+			num += Number(segment.num || 0)
+		})
+	})
+	return num
+}
+
+function isPendingRefundRecord(item) {
+	if (!item) return false
+	if (item.statusKey) return item.statusKey === 'pending'
+	return Number(item.isAgree || 0) === 0
+}
+
+function isApprovedRefundRecord(item) {
+	if (!item) return false
+	if (item.statusKey) return item.statusKey === 'approved'
+	return Number(item.isAgree || 0) === 1
+}
+
+// 申请类型：记录自身的 refundFlag 最权威；仅退款申请可能包含已核销商品，不能只看核销数量。
+// 记录没带类型时，先看商品行的退已收货/退待收货数量，再按整体核销情况兜底。
+function isLeaderReturnApply(record = {}, goodsRows = []) {
+	const flag = Number((record && record.refundFlag) || 0)
+	const desc = String((record && record.refundFlagDesc) || '')
+	if (flag === 1 || (!flag && desc.includes('仅退款'))) return false
+	if (flag === 2 || (!flag && desc.includes('退货退款'))) return true
+
+	const applyingRows = (Array.isArray(goodsRows) ? goodsRows : [])
+		.filter(row => Number((row && row.applyRefund) || 0) === 1)
+	if (!applyingRows.length) return false
+	const hasReturnNum = applyingRows.some(row => Number((row && row.refundGoodsNum) || 0) > 0)
+	const hasOnlyNum = applyingRows.some(row => row && row.refundNum !== undefined && row.refundNum !== null && Number(row.refundNum) > 0)
+	if (hasReturnNum && !hasOnlyNum) return true
+	if (hasOnlyNum && !hasReturnNum) return false
+	if (applyingRows.every(row => Number((row && row.receiptNum) || 0) === 0)) return false
+	if (applyingRows.every(row => Number((row && (row.pendingWriteOffNum || row.pendingRefundNum)) || 0) === 0)) return true
+	return false
+}
+
+// 申请中标签：只统计「待审核」那一条申请记录的数量，避免把历史已同意的数量也算进来。
+export function getLeaderRefundApplySummary(order = {}, records = []) {
+	const list = Array.isArray(records) ? records : []
+	const apply = list.find(item => isPendingRefundRecord(item) && item.refundGoodsMsg)
+	if (!apply) return []
+	const num = sumRefundRecordSegments(apply)
+	if (!(num > 0)) return []
+	// 申请类型只认申请记录自身的 refundFlag；记录没带类型时用已核销申请行兜底。
+	const isReturn = isLeaderReturnApply(apply, order.goods)
+	return [{ text: isReturn ? '申请退货退款' : '申请仅退款', num }]
+}
+
+// 本次待审核行只认商品行 applyRefund === 1，与审核体构造口径一致。
+// 申请原文偶尔会带历史/其他商品，单靠原文会把未申请的行也标成申请中。
+function resolvePendingGoodsRows(goodsList = []) {
+	return (Array.isArray(goodsList) ? goodsList : [])
+		.filter(goods => Number((goods && goods.applyRefund) || 0) === 1)
+}
+
+// 整单商品行的申请中标签：按待审核申请原文一次性配对到各商品行（同名多规格各算各的），
+// 返回 goodsId -> 标签。逐行调用会把同一段申请重复配给多行，所以列表/详情都先算整单再查表。
+export function getLeaderGoodsApplyMap(order = {}, records = []) {
+	const map = {}
+	const list = Array.isArray(records) ? records : []
+	// 同一订单可能有多条待审核记录，取最新的一条；老记录里的数量可能是历史累计值
+	const apply = list
+		.filter(item => isPendingRefundRecord(item) && item.refundGoodsMsg)
+		.sort((a, b) => Number((b && b.addTime) || 0) - Number((a && a.addTime) || 0))[0]
+	if (!apply) return map
+	const segments = parseLeaderRefundGoodsSegments(apply.refundGoodsMsg)
+	const matched = attachLeaderRefundSegments(resolvePendingGoodsRows(order.goods), segments)
+	// 申请类型只认申请记录自身的 refundFlag；记录没带类型时用已核销申请行兜底，
+	// 列表与详情共用这份映射，不会出现同一条申请两处文案不一致。
+	const isReturn = isLeaderReturnApply(apply, matched)
+	const label = isReturn ? '申请退货退款' : '申请仅退款'
+	matched.forEach(row => {
+		// 申请原文里的数量可能带上历史累计值，商品行的 pendingRefundNum/applyRefundNum
+		// 才是本次真实申请数量，优先用它，列表和详情都按同一口径展示
+		const applyNum = Number(firstValue(row, ['pendingRefundNum', 'applyRefundNum'], 0) || 0)
+		const num = applyNum > 0 ? applyNum : Number(row.currentRefundNum || 0)
+		if (!(num > 0)) return
+		const key = row.id || row.goodsId || row.name
+		if (!key) return
+		const name = String(row.name || row.goodsName || '')
+		const spec = String(row.specText || row.goodsInfo || '')
+		const prefix = name ? `${name}${spec ? ' ' + spec : ''} ` : ''
+		map[key] = [{ text: `${prefix}${label}`, num, isReturn }]
+	})
+	return map
+}
+
+// 按商品行展示已退款/已退货退款数量，带商品名+规格。
+// 以商品行累计数量 refundNum / refundGoodsNum 为准，但扣掉同一行「待审核」申请数量，
+// 避免把申请中的数量算成已处理；已退货 tab 等场景接口可能只返回部分商品行，
+// 此时用售后记录接口下发的完整商品行 fullGoods 补齐其余已退成功商品。
+export function getLeaderRefundProcessedByGoods(order = {}, records = [], fullGoods = []) {
+	const list = Array.isArray(records) ? records : []
+	// 兼容两种入参：商品行用 specText/goodsInfo，统计中间行用 spec
+	const rowKey = goods => `${String((goods && (goods.name || goods.goodsName)) || '')}|${String((goods && (goods.specText || goods.goodsInfo || goods.spec)) || '')}`
+
+	// 还在待审核、且没有任何已同意记录时，商品行上的累计字段只是本次申请占坑，
+	// 不能展示成「已退款/已退货退款」（售后详情和列表底部都要为空）。
+	const isPendingOrder = String(order.refundStatusText || '') === '待处理退货' || Number(order.refundStatus || 0) === 1
+	const hasApprovedRecord = list.some(item => isApprovedRefundRecord(item))
+	if (isPendingOrder && !hasApprovedRecord) return []
+
+	// 已同意记录是「已退款/已退货退款」的权威来源。先收集各规格数量，
+	// 同名同规格优先用记录值，避免商品行只更新了部分规格时漏展示其他规格。
+	const approvedKeys = {}
+	const approvedItems = []
+	list.forEach(item => {
+		if (!isApprovedRefundRecord(item) || !item.refundGoodsMsg) return
+		const segments = parseLeaderRefundGoodsSegments(item.refundGoodsMsg)
+		const flag = Number(item.refundFlag || 0) || Number(firstValue(order, ['refundFlag'], 0) || 0)
+		Object.keys(segments).forEach(rawName => {
+			const parts = rawName.split('-')
+			const name = parts[0] || rawName
+			const spec = parts.length > 1 ? parts.slice(1).join('-') : ''
+			const key = rowKey({ name, spec })
+			approvedKeys[key] = true
+			const num = (segments[rawName] || []).reduce((sum, seg) => sum + Number(seg.num || 0), 0)
+			approvedItems.push({ name, spec, num, flag })
+		})
+	})
+
+	// 完整商品行优先，当前 tab 的商品行兜底/补充；同名同规格只保留一行，数量取两者较大值
+	const goodsRows = []
+	const goodsByKey = {}
+	const mergeGoods = goods => {
+		if (!goods) return
+		const name = String(goods.name || goods.goodsName || '')
+		const spec = String(goods.specText || goods.goodsInfo || '')
+		const key = rowKey({ name, spec })
+		const row = goodsByKey[key]
+		if (!row) {
+			const created = {
+				name,
+				spec,
+				applyRefund: Number(goods.applyRefund || 0),
+				refundNum: Number(goods.refundNum || 0),
+				refundGoodsNum: Number(goods.refundGoodsNum || 0)
+			}
+			goodsByKey[key] = created
+			goodsRows.push(created)
+			return
+		}
+		row.refundNum = Math.max(row.refundNum, Number(goods.refundNum || 0))
+		row.refundGoodsNum = Math.max(row.refundGoodsNum, Number(goods.refundGoodsNum || 0))
+		const applyRefund = Number(goods.applyRefund || 0)
+		if (Number(row.applyRefund || 0) === 1 || applyRefund === 1) row.applyRefund = 1
+		else if (!row.applyRefund && applyRefund) row.applyRefund = applyRefund
+		if (!row.name) row.name = name
+		if (!row.spec) row.spec = spec
+	}
+	const full = Array.isArray(fullGoods) && fullGoods.length ? fullGoods : []
+	full.forEach(mergeGoods)
+	;(Array.isArray(order.goods) ? order.goods : []).forEach(mergeGoods)
+
+	// 待审核申请占坑已计入商品行累计字段，底部只展示已审核数量，所以要按行扣掉本次申请量
+	const pendingDeduction = {}
+	const apply = list.find(item => isPendingRefundRecord(item) && item.refundGoodsMsg)
+	if (apply) {
+		const segments = parseLeaderRefundGoodsSegments(apply.refundGoodsMsg)
+		const flag = Number(apply.refundFlag || 0) || Number(firstValue(order, ['refundFlag'], 0) || 0)
+		const desc = String(apply.refundFlagDesc || firstValue(order, ['refundFlagDesc', 'refundDesc'], '') || '')
+		const isReturn = flag === 2 || (!flag && desc.includes('退货退款'))
+		attachLeaderRefundSegments(resolvePendingGoodsRows(goodsRows), segments).forEach(row => {
+			const key = rowKey(row)
+			if (!pendingDeduction[key]) pendingDeduction[key] = { only: 0, returned: 0 }
+			if (isReturn) pendingDeduction[key].returned += Number(row.currentRefundNum || 0)
+			else pendingDeduction[key].only += Number(row.currentRefundNum || 0)
+		})
+	}
+
+	const totals = {}
+	const add = (name, spec, only, returned) => {
+		const key = rowKey({ name, spec })
+		if (!totals[key]) totals[key] = { name, spec, only: 0, returned: 0 }
+		totals[key].only += Number(only || 0)
+		totals[key].returned += Number(returned || 0)
+	}
+	goodsRows.forEach(row => {
+		// 已同意记录已有的规格以记录为准，避免商品行累计值漏掉同商品的其他规格
+		if (approvedKeys[rowKey(row)]) return
+		const deduction = pendingDeduction[rowKey(row)] || {}
+		add(
+			row.name,
+			row.spec,
+			Math.max(row.refundNum - Number(deduction.only || 0), 0),
+			Math.max(row.refundGoodsNum - Number(deduction.returned || 0), 0)
+		)
+	})
+
+	// 已同意记录覆盖所有申请过的商品/规格；记录里没有但商品行有的走上面兜底
+	approvedItems.forEach(item => {
+		if (item.flag === 2) add(item.name, item.spec, 0, item.num)
+		else add(item.name, item.spec, item.num, 0)
+	})
+
+	const result = []
+	Object.keys(totals).forEach(key => {
+		const row = totals[key]
+		const prefix = row.name ? `${row.name}${row.spec ? ' ' + row.spec : ''} ` : ''
+		if (row.only > 0) result.push({ text: `${prefix}已退款`, num: row.only })
+		if (row.returned > 0) result.push({ text: `${prefix}已退货退款`, num: row.returned })
+	})
+	return result
+}
+
+// 底部统计 = 该订单在退款申请表中的全部商品数量合计（含待审核），
+// 直接取接口字段 refundOnlyNum / refundReturnNum，不做任何扣减；
+// 历史订单没下发这两个字段时，退回商品行的累计数量。
+export function getLeaderRefundProcessedSummary(records = [], order = {}) {
+	let only = Number(firstValue(order, ['refundOnlyNum'], 0) || 0)
+	let returned = Number(firstValue(order, ['refundReturnNum'], 0) || 0)
+	if (!only && !returned) {
+		const goods = Array.isArray(order.goods) ? order.goods : []
+		goods.forEach(item => {
+			only += Number(firstValue(item, ['refundNum'], 0) || 0)
+			returned += Number(firstValue(item, ['refundGoodsNum'], 0) || 0)
+		})
+	}
+	// 始终返回两项，数量为 0 也要显示口径
+	return [
+		{ text: '已退款', num: only },
+		{ text: '已退货退款', num: returned }
+	]
+}
+
 export function resolveLeaderRefundNum(goods = {}, refundFlag = 0) {
 	if (goods.currentRefundNum !== undefined) return Number(goods.currentRefundNum || 0)
 	const flag = Number(refundFlag || 0)
@@ -533,6 +846,8 @@ export function normalizeLeaderRefundApplyRow(row = {}) {
 		const mapped = {
 			id: Number(item.orderGoodsId || item.id || 0),
 			goodsId: Number(item.goodsId || 0),
+			// 文档 2026-11-23：LeaderRefundApplyGoodsResponse 新增 skuId
+			skuId: Number(item.skuId || 0),
 			name: item.goodsName || '',
 			img: item.goodsImg || '',
 			price: Number(item.goodsPrice || 0),
@@ -604,10 +919,11 @@ export function buildLeaderRefundSelection(order = {}, options = {}) {
 	const goodsList = Array.isArray(order.goods) ? order.goods : []
 	const refundFlag = Number(order.refundFlag || options.refundFlag || 0)
 	const segments = parseLeaderRefundGoodsSegments(options.refundGoodsMsg || '')
-	// 申请原文匹配到的行（数量/金额取本次申请）优先；
-	// 匹配不上时只保留「本次待审核」的行，绝不能带上历史已同意的行（重复退款）。
-	const matched = attachLeaderRefundSegments(goodsList, segments)
+	// 申请原文只能配给「本次待审核」行：同名同规格可能同时存在历史已退行，
+	// 若先匹配到历史行再过滤，审核选择集会变空，点击「同意退款」就会失败。
 	const pending = goodsList.filter(goods => Number(goods.applyRefund || 0) === 1)
+	const candidates = pending.length ? pending : goodsList
+	const matched = attachLeaderRefundSegments(candidates, segments)
 	const source = matched.length ? matched : pending
 	if (source.length === 0) return {}
 	return buildRefundSelectionForOrder(Object.assign({}, order, { refundFlag, goods: source }))

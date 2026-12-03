@@ -44,11 +44,12 @@ assert.equal(normalizeLeaderOrder({ applyStatus: 3, goods: [{ applyRefund: 1 }] 
 // 5) 核销记录：明细与文本在回灌后不丢，时间/自提点沿用已归一化字段。
 const verifyRaw = [{
 	id: 7, verifyType: 2, staffName: '团长', verifyPointName: 'A点', addTime: '2026-09-17 10:00',
-	verifyGoodsMsg: [{ goodsId: 1, goodsName: '西瓜', skuNames: '500g', goodsUnit: '个', verifyNum: 2, receiptNum: 2, goodsPrice: 0.01 }]
+	verifyGoodsMsg: [{ goodsId: 1, skuId: 9, goodsName: '西瓜', skuNames: '500g', goodsUnit: '个', verifyNum: 2, receiptNum: 2, goodsPrice: 0.01 }]
 }]
 const verifyOnce = normalizeLeaderVerifyRecords(verifyRaw)
 assert.deepEqual(normalizeLeaderVerifyRecords(verifyOnce), verifyOnce)
 assert.equal(verifyOnce[0].goodsText, '西瓜-500g×2个')
+assert.equal(verifyOnce[0].goods[0].skuId, 9)
 assert.equal(verifyOnce[0].time, '2026-09-17 10:00')
 assert.equal(normalizeLeaderOrder(Object.assign({}, normalizeLeaderOrder({ verifyRecords: verifyRaw }), {})).verifyRecords[0].goodsText, '西瓜-500g×2个')
 
